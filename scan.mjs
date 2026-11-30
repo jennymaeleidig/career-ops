@@ -48,7 +48,6 @@ import {
   openSync,
   readFileSync,
   realpathSync,
-  renameSync,
   statSync,
   unlinkSync,
   writeFileSync,
@@ -72,6 +71,7 @@ import { computeListingFingerprint } from './listing-fingerprint.mjs';
 import { resolveColumns, parseTrackerRow, normalizeTextKey, extractReqNumber, REQ_NUMBER_RE } from './tracker-parse.mjs';
 import { workdayDedupKey, stripWorkdayRepostSuffix, isWorkdayJobUrl } from './providers/workday.mjs';
 import { normalizeCompany, appendLedgerRows, companiesMatchIgnoringCorporateForm, LEGAL_SUFFIXES } from './tracker-utils.mjs';
+import { renameSyncWithRetry } from './lib/rename-retry.mjs';
 import { normalizeCompanyName } from './invite-match.mjs';
 import { withPipelineLock } from './pipeline-lock.mjs';
 import { compileKeyword, compilePositiveKeyword, compileContentKeyword, buildTitleFilter, foldTitle, foldContentText, compileContentTraits } from './title-keywords.mjs';
@@ -191,6 +191,8 @@ export const VERIFY_CONCURRENCY = 10;
 
 export function companyFetchHost(company) {
   try {
+    const group = company?._provider?.fetchConcurrencyGroup;
+    if (group) return `provider:${company._provider.id}`;
     const declared = company?._provider?.fetchHost?.(company);
     if (typeof declared === 'string' && declared.trim()) return declared.trim().toLowerCase();
     const detected = company?._provider?.detect?.(company);
@@ -203,6 +205,22 @@ export function companyFetchHost(company) {
   } catch {
     return '';
   }
+}
+
+export function companyFetchPoolOptions(targets, hostLimit = HOST_CONCURRENCY) {
+  const limits = new Map();
+  const hosts = targets.map((target) => {
+    const host = companyFetchHost(target);
+    const groupLimit = target?._provider?.fetchConcurrencyGroup?.limit;
+    if (Number.isSafeInteger(groupLimit) && groupLimit > 0) {
+      limits.set(host, Math.min(hostLimit, groupLimit));
+    }
+    return host;
+  });
+  return {
+    hostOf: (_task, index) => hosts[index],
+    hostLimit: (host) => limits.get(host) ?? hostLimit,
+  };
 }
 const PROGRESS_EVERY = 25;
 
@@ -225,7 +243,7 @@ export function atomicWriteFile(filePath, text) {
     fsyncSync(fd);
     closeSync(fd);
     fd = null;
-    renameSync(tempPath, targetPath);
+    renameSyncWithRetry(tempPath, targetPath);
     try {
       directoryFd = openSync(path.dirname(targetPath), 'r');
       fsyncSync(directoryFd);
@@ -713,7 +731,10 @@ export function locationHintFromUrl(url) {
   } catch {
     return '';
   }
-  if (!parsed.hostname.toLowerCase().endsWith('.myworkdayjobs.com')) return '';
+  const host = parsed.hostname.toLowerCase();
+  // myworkdaysite.com uses the same /job/{Location}/{Title} path. The display
+  // line is still "5 Locations", so a blocked country in that path was kept.
+  if (!host.endsWith('.myworkdayjobs.com') && !host.endsWith('.myworkdaysite.com')) return '';
   const segments = parsed.pathname.split('/').filter(Boolean);
   const jobIdx = segments.lastIndexOf('job');
   // Workday also emits /job/{Title}_{ReqId}; a location needs a title after it.
@@ -882,14 +903,19 @@ export function buildLocationFilter(locationFilter) {
 // Optional opt-in. If `max_posting_age_days` is absent (or not a positive
 // integer) in portals.yml, every offer passes. An offer is skipped only when
 // the provider supplied a postedAt (epoch ms) AND it is older than N days.
-// Offers with no date always pass — same "don't penalize missing data"
-// convention as the location filter. `now` is injectable for deterministic tests.
+// Offers with no date pass — same "don't penalize missing data" convention as
+// the location filter — unless the provider gave a lower bound on the age
+// (`minAgeDays`, e.g. Workday's "Posted 30+ Days Ago") that already puts the
+// offer outside the window (#7514). `now` is injectable for deterministic tests.
 export function buildPostingAgeFilter(maxAgeDays, now = Date.now()) {
   const max = Number(maxAgeDays);
   if (!Number.isInteger(max) || max <= 0) return () => true;
   const cutoff = now - max * 24 * 60 * 60 * 1000; // N days in ms, subtracted from now
-  return (postedAt) => {
-    if (typeof postedAt !== 'number' || !Number.isFinite(postedAt)) return true;
+  return (postedAt, minAgeDays) => {
+    if (typeof postedAt !== 'number' || !Number.isFinite(postedAt)) {
+      // Strictly greater: "30+" against a 30-day window could still be day 30.
+      return !(Number.isFinite(minAgeDays) && minAgeDays > max);
+    }
     return postedAt >= cutoff;
   };
 }
@@ -996,16 +1022,22 @@ export function resolveEarlyStopMs(effectiveAfter, maxAgeDays, now = Date.now())
 // ── Absolute posted-date filter ─────────────────────────────────────
 // CLI-only (--posted-after / --posted-before), unlike the config-driven
 // relative max_posting_age_days above. Both bounds optional and inclusive
-// (before is treated as end-of-day). A job with no postedAt always passes —
-// same "don't penalize missing data" convention as buildPostingAgeFilter.
-export function buildPostedDateFilter(afterIso, beforeIso) {
+// (before is treated as end-of-day). A job with no postedAt passes — same
+// "don't penalize missing data" convention as buildPostingAgeFilter — unless
+// its `minAgeDays` lower bound means it was posted before the after-bound.
+export function buildPostedDateFilter(afterIso, beforeIso, now) {
   const afterMs = afterIso ? Date.parse(afterIso) : NaN;
   const beforeMs = beforeIso ? Date.parse(`${beforeIso}T23:59:59.999Z`) : NaN;
   const hasAfter = Number.isFinite(afterMs);
   const hasBefore = Number.isFinite(beforeMs);
   if (!hasAfter && !hasBefore) return () => true;
-  return (postedAt) => {
-    if (typeof postedAt !== 'number' || !Number.isFinite(postedAt)) return true;
+  return (postedAt, minAgeDays) => {
+    if (typeof postedAt !== 'number' || !Number.isFinite(postedAt)) {
+      // Use the filtering time by default, after the board was read, so the
+      // latest possible posting date errs toward keeping the posting.
+      const latest = Number.isFinite(minAgeDays) ? (now ?? Date.now()) - minAgeDays * 86_400_000 : Infinity;
+      return !(hasAfter && latest < afterMs);
+    }
     if (hasAfter && postedAt < afterMs) return false;
     if (hasBefore && postedAt > beforeMs) return false;
     return true;
@@ -1408,22 +1440,114 @@ export const DEFAULT_VISA_NEGATIVE = [
   // (Relocation wording is deliberately excluded: relocation != sponsorship.)
   'citizens and permanent residents only',
   'permanent residents only',
-];
+  ...visaRefusalPhrases(),
+].filter((k, i, all) => all.indexOf(k) === i);
+
+// Refusals that contain a positive keyword. Negatives are checked first and
+// matching is a plain substring test, so a refusal has to be listed here or
+// the positive inside it ("visa sponsorship", "eligible for sponsorship")
+// wins: strict mode keeps a posting that says it will NOT sponsor, and
+// default mode keeps it too. Measured on 7,168 public Greenhouse, Ashby and
+// Lever postings (2026-11-19): strict mode kept 939, and in 93 of them every
+// mention of sponsorship was a refusal, most often "visa sponsorship is not
+// offered for this role" and "we are unable to offer visa sponsorship".
+// Curly apostrophes are folded to straight ones before matching, so "n't"
+// covers "can’t" and "won’t" as well. Reading whole Greenhouse bodies
+// (2026-11-26, 7,933 postings) turned up four more refusals that sat past the
+// old 4,000-character cut, so they are listed too ("does not include visa
+// sponsorship", "without the need for new visa sponsorship", "visa
+// sponsorship and relocation support are not available" and "Visa
+// Sponsorship is not offer").
+function visaRefusalPhrases() {
+  const sponsorship = ['sponsorship', 'visa sponsorship', 'work visa sponsorship'];
+  const anySponsorship = [...sponsorship, 'company sponsorship', 'employer sponsorship'];
+  const cross = (prefixes, objects) => prefixes.flatMap(p => objects.map(o => `${p} ${o}`));
+  return [
+    // "we are unable to offer visa sponsorship", "this role does not support
+    // visa sponsorship", "we can't provide sponsorship"
+    ...cross(
+      ['not', "n't", 'unable to', 'not able to', 'not currently able to', 'not in a position to']
+        .flatMap(neg => ['offer', 'provide', 'support'].map(verb => `${neg} ${verb}`)),
+      sponsorship,
+    ),
+    // "this position does not include visa sponsorship". Visa objects only,
+    // because "the benefits do not include sponsorship for conferences" is
+    // about something else.
+    ...cross(
+      ['not', "n't", 'unable to', 'not able to', 'not currently able to', 'not in a position to']
+        .map(neg => `${neg} include`),
+      ['visa sponsorship', 'work visa sponsorship'],
+    ),
+    // "work authorization that does not require sponsorship", "applicants
+    // must not require visa sponsorship now or in the future". Only in these
+    // framings: "we sponsor visas and welcome those who do not require
+    // sponsorship" offers sponsorship, so a bare "not require sponsorship"
+    // would drop it.
+    ...cross(
+      [
+        ...['authorization', 'authorisation']
+          .flatMap(a => [`${a} that does not require`, `${a} that doesn't require`]),
+        'must not require',
+        'must not now or in the future require',
+      ],
+      anySponsorship,
+    ),
+    // "you must be able to work without requiring visa sponsorship"
+    ...cross(['without requiring', 'without needing', 'without the need for'], anySponsorship),
+    // "You must be work authorized in the United States without the need for
+    // new visa sponsorship". Only in this measured framing, because "we
+    // welcome candidates who can work without the need for new visa
+    // sponsorship" can also be welcome text in a posting that sponsors.
+    'authorized in the united states without the need for new visa sponsorship',
+    'without visa sponsorship',
+    // "this position is not eligible for visa sponsorship"
+    'not eligible for sponsorship',
+    'not eligible for visa sponsorship',
+    'ineligible for sponsorship',
+    'ineligible for visa sponsorship',
+    // "visa sponsorship is not offered for this role"
+    'sponsorship is not offered',
+    'sponsorship not offered',
+    'sponsorship is not provided',
+    'sponsorship not provided',
+    'sponsorship will not be offered',
+    'sponsorship will not be provided',
+    'sponsorship cannot be offered',
+    'sponsorship cannot be provided',
+    // "Visa Sponsorship is not offer for this position", a typo one employer
+    // repeats on every posting
+    'sponsorship is not offer',
+    // "visa sponsorship and relocation support are not available"
+    'sponsorship and relocation support are not available',
+    'sponsorship and relocation are not available',
+    // "we won't sponsor visas", "we are not currently able to sponsor visas"
+    "n't sponsor",
+    'will not sponsor',
+    'not currently sponsor',
+    'not currently able to sponsor',
+    'not in a position to sponsor',
+  ];
+}
+
+// Fold curly apostrophes so "can’t" and "can't" match the same keyword.
+function foldApostrophes(text) {
+  return text.replace(/[\u2018\u2019\u02bc]/g, "'");
+}
 
 export function buildVisaFilter(visaFilter) {
   if (!visaFilter || visaFilter.enabled === false) return () => true;
-  const positive = visaFilter.positive != null
+  const positive = (visaFilter.positive != null
     ? normalizeKeywordList(visaFilter.positive)
-    : DEFAULT_VISA_POSITIVE.slice();
-  const negative = visaFilter.negative != null
+    : DEFAULT_VISA_POSITIVE.slice()).map(foldApostrophes);
+  const negative = (visaFilter.negative != null
     ? normalizeKeywordList(visaFilter.negative)
-    : DEFAULT_VISA_NEGATIVE.slice();
+    : DEFAULT_VISA_NEGATIVE.slice()).map(foldApostrophes);
   const requireMention = visaFilter.require_mention === true;
 
   return (description) => {
     const hasText = typeof description === 'string' && description.trim() !== '';
     if (!hasText) return !requireMention;
-    const lower = description.toLowerCase();
+    const lower = foldApostrophes(description.toLowerCase());
     if (negative.length > 0 && negative.some(k => lower.includes(k))) return false;
     if (!requireMention) return true;
     if (positive.length === 0) return true;
@@ -1436,8 +1560,8 @@ export function buildVisaFilter(visaFilter) {
 // pass, byte-identical to before the filter existed.
 //
 // Reads the structured `job.employmentType` a provider sets from the source's
-// own field (providers/_employment-type.mjs; today Himalayas, We Work Remotely,
-// Remotive, Ashby and Lever), never the title or description. A local parser
+// own field (providers/_employment-type.mjs; templates/portals.example.yml
+// lists the providers that set it), never the title or description. A local parser
 // may emit a raw label ("Contractor"); it is normalized here the same way.
 //
 // Semantics:
@@ -2291,9 +2415,8 @@ export function isUnseenLanguageVersion(seenRows, candidate, siblings = []) {
 /**
  * The leading checkbox marker of a `data/pipeline.md` entry.
  *
- * Only ` ` and `x` are recognized, matching the pre-existing gates: `- [!]`
- * marks a URL that could not be fetched, which is not evidence a posting was
- * surfaced.
+ * Only ` `, `x`, and `X` are recognized. `- [!]` marks a URL that could not
+ * be fetched, which is not evidence a posting was surfaced.
  *
  * Anchored, because the URL it guards is then matched anywhere in the entry: a
  * hand-written note that happens to contain checkbox syntax mid-sentence and a
@@ -2301,7 +2424,7 @@ export function isUnseenLanguageVersion(seenRows, candidate, siblings = []) {
  * whitespace is tolerated so an indented entry still dedupes, as it did when the
  * URL had to sit immediately after the checkbox.
  */
-const PIPELINE_CHECKBOX_RE = /^\s*- \[[ x]\]\s+/;
+const PIPELINE_CHECKBOX_RE = /^\s*- \[[ xX]\]\s+/;
 
 /**
  * As `PIPELINE_CHECKBOX_RE`, but rejecting indentation.
@@ -2310,7 +2433,7 @@ const PIPELINE_CHECKBOX_RE = /^\s*- \[[ x]\]\s+/;
  * replaces: widening it would seed *more* role keys, and one role key suppresses
  * every other posting that shares it.
  */
-const PIPELINE_CHECKBOX_STRICT_RE = /^- \[[ x]\]\s+/;
+const PIPELINE_CHECKBOX_STRICT_RE = /^- \[[ xX]\]\s+/;
 
 /**
  * A labeled trailing segment of a pipeline entry, as written by the two writers
@@ -2696,6 +2819,49 @@ function defaultCompanyNormalizer(name) {
   return String(name ?? '').trim().toLowerCase();
 }
 
+// Longer forms first so "incorporated" is taken whole. The separator is only
+// the suffix boundary: punctuation inside the remaining name stays, so
+// "C++ Consulting" does not collapse into "C Consulting".
+const TRAILING_LEGAL_SUFFIX_RE = new RegExp(
+  `(?:^|[\\s,.])(?:${[...LEGAL_SUFFIXES].sort((a, b) => b.length - a.length).join('|')})\\.?$`,
+  'u',
+);
+
+function companyStemForDedup(name) {
+  let key = String(name ?? '')
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+  const folded = key;
+  let guard = 0;
+  while (key && guard++ < LEGAL_SUFFIXES.length + 1) {
+    const match = TRAILING_LEGAL_SUFFIX_RE.exec(key);
+    // A name that is only a suffix keeps that suffix. Stripping it would make
+    // every such label the same empty key.
+    if (!match || match.index === 0) break;
+    key = key.slice(0, match.index).replace(/[\s,.]+$/u, '').trim();
+  }
+  return key || folded;
+}
+
+// "Acme, Inc." and "Acme Inc." are the same explicit alias as "Acme Inc".
+// The suffix word stays, so the label is not the stem "acme". Punctuation
+// inside the remaining name stays.
+function companyAliasSpelling(name) {
+  const key = String(name ?? '')
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+  const match = TRAILING_LEGAL_SUFFIX_RE.exec(key);
+  if (!match || match.index === 0) return key;
+  const suffixWord = match[0].replace(/^[\s,.]+/u, '').replace(/\.+$/u, '');
+  const head = key.slice(0, match.index).replace(/[\s,.]+$/u, '').trim();
+  if (!head || !suffixWord) return key;
+  return `${head} ${suffixWord}`;
+}
+
 /**
  * Build a company-name canonicalizer from `config.company_aliases`.
  *
@@ -2719,6 +2885,9 @@ function defaultCompanyNormalizer(name) {
  */
 export function buildCompanyCanonicalizer(aliases) {
   const map = new Map();
+  // An explicit alias claimed by two canonical names. Lookup returns that
+  // label unchanged, before the suffix stem can fold it into one of them.
+  const ambiguousExplicit = new Set();
   if (aliases && typeof aliases === 'object' && !Array.isArray(aliases)) {
     const entries = Object.entries(aliases);
     const canonicalKeys = new Set();
@@ -2731,23 +2900,45 @@ export function buildCompanyCanonicalizer(aliases) {
       canonicalKeys.add(canon);
     }
 
-    const aliasTargets = new Map();
+    const explicitTargets = new Map();
+    const stemTargets = new Map();
+    const claim = (bucket, form, canon) => {
+      // A canonical key keeps its own identity, even when it is also the
+      // suffix-stripped form of someone else's alias.
+      if (!form || canonicalKeys.has(form)) return;
+      if (!bucket.has(form)) bucket.set(form, new Set());
+      bucket.get(form).add(canon);
+    };
     for (const [canonical, list] of entries) {
       const canon = defaultCompanyNormalizer(canonical);
       if (!canon) continue;
       const arr = Array.isArray(list) ? list : [list];
       for (const a of arr) {
         const alias = defaultCompanyNormalizer(a);
-        if (!alias || canonicalKeys.has(alias)) continue;
-        if (!aliasTargets.has(alias)) aliasTargets.set(alias, new Set());
-        aliasTargets.get(alias).add(canon);
+        claim(explicitTargets, alias, canon);
+        const spelled = companyAliasSpelling(alias);
+        if (spelled !== alias) claim(explicitTargets, spelled, canon);
+        const stemmed = companyStemForDedup(alias);
+        if (stemmed && stemmed !== alias) claim(stemTargets, stemmed, canon);
       }
     }
 
-    // Ambiguous aliases fail open as their raw normalized label. This may allow
-    // a duplicate through, but it cannot silently suppress another company.
-    for (const [alias, targets] of aliasTargets) {
+    // An explicit alias wins over a stem inferred from a different alias.
+    // An ambiguous explicit alias stays out of the map. A punctuated form
+    // of that alias is the same collision, so it stays out too.
+    for (const [alias, targets] of explicitTargets) {
+      const spelled = companyAliasSpelling(alias);
+      if ((explicitTargets.get(spelled)?.size ?? 0) > 1) {
+        ambiguousExplicit.add(spelled);
+        if (spelled !== alias) ambiguousExplicit.add(alias);
+        continue;
+      }
       if (targets.size === 1) map.set(alias, targets.values().next().value);
+      else ambiguousExplicit.add(alias);
+    }
+    for (const [stem, targets] of stemTargets) {
+      if (explicitTargets.has(stem) || targets.size !== 1) continue;
+      map.set(stem, targets.values().next().value);
     }
   }
 
@@ -2759,7 +2950,18 @@ export function buildCompanyCanonicalizer(aliases) {
    */
   return function canonicalizeCompany(name) {
     const key = defaultCompanyNormalizer(name);
-    return map.get(key) ?? key;
+    const spelled = companyAliasSpelling(key);
+    // A canonical name keeps its identity. Any other spelling of an
+    // ambiguous alias stays unresolved, including "Acme Inc." when "acme inc"
+    // is already claimed twice.
+    const ownName = map.has(key) && map.get(key) === key;
+    if (!ownName && ambiguousExplicit.has(spelled)) return spelled;
+    if (ambiguousExplicit.has(key)) return key;
+    if (map.has(key)) return map.get(key);
+    if (spelled !== key && map.has(spelled)) return map.get(spelled);
+    const stemmed = companyStemForDedup(key);
+    if (stemmed !== key && map.has(stemmed)) return map.get(stemmed);
+    return key;
   };
 }
 
@@ -3061,7 +3263,7 @@ export function normalizeLocationForDedup(location) {
  * @returns {string} Stable dedupe key: `company::role`, or `company::role@@places`.
  */
 export function companyRoleDedupKey(company, role, canonicalize = defaultCompanyNormalizer, location = undefined) {
-  const base = `${canonicalize(company)}::${normalizeRoleForDedup(role)}`;
+  const base = `${companyStemForDedup(canonicalize(company))}::${normalizeRoleForDedup(role)}`;
   const places = normalizeLocationForDedup(location);
   // `@@` and not a third `::`: normalizeTextKey strips punctuation, so neither
   // the role nor the location component can ever contain the separator, and a
@@ -3589,6 +3791,23 @@ function normalizeScanUrl(value) {
   return String(value ?? '').trim().split(/\s+/)[0] || '';
 }
 
+// A posting locator is a URL only when it is an absolute http(s) one. Anything
+// else — a `javascript:` href a hostile board put in its listing, `file:`, a
+// placeholder, a scheme typo — is not a posting, and writing it into the inbox
+// or the scan history puts board-authored text where the agent reads it as
+// data. url-key.mjs's normalizeUrl already draws that line for dedup keys; this
+// is the same predicate at the write boundary.
+export function safePostingUrl(value) {
+  const token = normalizeScanUrl(value);
+  if (!token) return '';
+  try {
+    const parsed = new URL(token);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? token : '';
+  } catch {
+    return '';
+  }
+}
+
 const MARKDOWN_ESCAPE_CHARS = {
   '\\': '\\\\',
   '[': '\\[',
@@ -3602,8 +3821,15 @@ export function sanitizeMarkdownField(value) {
 }
 
 function sanitizePipelineUrl(value) {
-  return normalizeScanUrl(value)
+  // Percent-encode the three characters that can break the row's markdown cell:
+  // a backtick opens inline code, and `<`/`>` can be read as HTML. Encoding
+  // keeps the value a URL (a server decodes it back) where HTML-escaping would
+  // turn it into markup the reader has to unescape.
+  return safePostingUrl(value)
     .replace(/[\\[\]]/g, char => MARKDOWN_ESCAPE_CHARS[char])
+    .replace(/`/g, '%60')
+    .replace(/</g, '%3C')
+    .replace(/>/g, '%3E')
     .replace(/\|/g, '%7C');
 }
 
@@ -3657,6 +3883,9 @@ export function formatTrustSegment(offer) {
 
 export function formatPipelineOffer(offer) {
   const url = sanitizePipelineUrl(offer.url);
+  // No safe http(s) URL, no row: an offer the board could not describe as a
+  // posting must not become a line the pipeline mode then tries to evaluate.
+  if (!url) return '';
   const company = sanitizeMarkdownField(offer.company);
   const title = sanitizeMarkdownField(offer.title);
   // Optional trailing columns, each sanitized like every other field:
@@ -3702,7 +3931,7 @@ function postedAtIsoDate(postedAt) {
 }
 export function formatScanHistoryRow(offer, date, status = 'added') {
   const record = {
-    url: normalizeScanUrl(offer.url),
+    url: safePostingUrl(offer.url),
     first_seen: date,
     portal: offer.source,
     title: offer.title,
@@ -3949,7 +4178,12 @@ Paste job URLs below as \`- [ ] {url}\` then run \`/career-ops pipeline\`.
 
 function sameJobWriteKey(url) {
   if (typeof url !== 'string' || !url) return '';
-  return canonicalJobKey(url) || url;
+  // No fallback to the raw string: a URL that is not an http(s) posting has no
+  // key, and the callers below treat "no key" as "not a row". The old
+  // `|| url` fallback gave every `javascript:`/`file:`/placeholder value a
+  // non-empty key, so it was written to pipeline.md and scan-history.tsv —
+  // exactly the board-authored text the sanitizer above exists to keep out.
+  return canonicalJobKey(url);
 }
 
 // Keys whose history rows no longer pin. A still-pinning row of the same
@@ -4055,9 +4289,11 @@ export async function appendToPipeline(offers, {
   scanHistoryPath = SCAN_HISTORY_PATH,
   historyPolicy = null,
 } = {}) {
-  if (offers.length === 0) return;
+  if (offers.length === 0) return 0;
 
-  await withPipelineLock(pipelinePath, async () => {
+  // The row count comes back through the lock so the caller can tell a saved
+  // offer from one this write boundary refused (#7740).
+  return await withPipelineLock(pipelinePath, async () => {
     // Auto-create with standard skeleton if missing (fresh-install guard).
     let text = existsSync(pipelinePath)
       ? readFileSync(pipelinePath, 'utf-8')
@@ -4073,7 +4309,13 @@ export async function appendToPipeline(offers, {
       if (err?.code !== 'EISDIR') throw err;
     }
     const fresh = offersMissingFromPipeline(offers, text, historyText, policy);
-    if (fresh.length === 0) return;
+    if (fresh.length === 0) return 0;
+    // formatPipelineOffer returns '' for an offer with no safe http(s) URL. The
+    // filter is belt-and-braces: offersMissingFromPipeline already drops those
+    // through sameJobWriteKey, but a row joined from an empty entry would be a
+    // bare `- [ ]  | Company | Role` line the pipeline mode still parses.
+    const rows = fresh.map(formatPipelineOffer).filter(Boolean);
+    if (rows.length === 0) return 0;
 
     const headings = [...text.matchAll(/^##[ \t].*$/gm)];
     const pending = headings.find(h => sectionKind(h[0]) === 'pending');
@@ -4082,7 +4324,7 @@ export async function appendToPipeline(offers, {
       // No Pending section found — insert one before Processed (or at end)
       const processed = headings.find(h => sectionKind(h[0]) === 'processed');
       const insertAt = processed ? processed.index : text.length;
-      const block = `\n## Pending\n\n` + fresh.map(formatPipelineOffer).join('\n') + '\n\n';
+      const block = `\n## Pending\n\n` + rows.join('\n') + '\n\n';
       text = text.slice(0, insertAt) + block + text.slice(insertAt);
     } else {
       // Find the end of existing Pending content (next ## or end)
@@ -4090,11 +4332,12 @@ export async function appendToPipeline(offers, {
       const nextSection = text.indexOf('\n## ', afterMarker);
       const insertAt = nextSection === -1 ? text.length : nextSection;
 
-      const block = '\n' + fresh.map(formatPipelineOffer).join('\n') + '\n';
+      const block = '\n' + rows.join('\n') + '\n';
       text = text.slice(0, insertAt) + block + text.slice(insertAt);
     }
 
     atomicWriteFile(pipelinePath, text);
+    return rows.length;
   });
 }
 
@@ -4140,11 +4383,17 @@ export async function appendToScanHistory(offers, date, status = 'added', {
     const policy = historyPolicy ?? historyPolicyFromPortals();
     const fresh = offersMissingFromHistory(offers, status, readIfExists(historyPath), policy);
     if (fresh.length === 0) return 0;
+    // A direct caller (not the scanner) can hand this an offer whose URL is not
+    // http(s). sameJobWriteKey already drops those; the filter keeps a future
+    // caller from writing a row with an empty url, which every reader skips
+    // silently and so would look like data loss.
+    const recorded = fresh.filter(o => safePostingUrl(o.url));
+    if (recorded.length === 0) return 0;
 
-    const lines = fresh.map(o => formatScanHistoryRow(o, date, status)).join('\n') + '\n';
+    const lines = recorded.map(o => formatScanHistoryRow(o, date, status)).join('\n') + '\n';
 
     appendLedgerRows(historyPath, lines);
-    return fresh.length;
+    return recorded.length;
   };
 
   if (alreadyLocked) return write();
@@ -4531,7 +4780,6 @@ export async function parallelFetch(tasks, limit, onDone = () => {}, { hostOf = 
 
   const n = tasks.length;
   if (n === 0 || !(limit > 0)) return [];
-  const perHost = Math.max(1, hostLimit);
   const hosts = tasks.map((task, index) => {
     try {
       const host = hostOf(task, index);
@@ -4540,6 +4788,11 @@ export async function parallelFetch(tasks, limit, onDone = () => {}, { hostOf = 
       return '';
     }
   });
+  const hostCaps = new Map();
+  for (const host of new Set(hosts.filter(Boolean))) {
+    const cap = typeof hostLimit === 'function' ? hostLimit(host) : hostLimit;
+    hostCaps.set(host, Math.max(1, cap));
+  }
   const results = new Array(n);
   const pending = hosts.map((_, index) => index);
   const hostActive = new Map();
@@ -4552,7 +4805,7 @@ export async function parallelFetch(tasks, limit, onDone = () => {}, { hostOf = 
       const index = pending[k];
       const host = hosts[index];
       // An empty host is not a bucket. Unknown URLs must not share one cap.
-      if (host && (hostActive.get(host) || 0) >= perHost) continue;
+      if (host && (hostActive.get(host) || 0) >= hostCaps.get(host)) continue;
       pending.splice(k, 1);
       return index;
     }
@@ -5007,6 +5260,15 @@ async function main() {
   const sinceDays = since.days;
 
   const effectiveAfter = resolveEffectiveAfter(postedAfter, sinceDays);
+  // Each bound is a valid date on its own, but a lower bound past the upper
+  // one leaves an empty window: every dated posting is filtered out and the
+  // run reports it as an ordinary "Filtered by posted date" count. Swapped
+  // dates or a mistyped year are the same typo the checks above exist for.
+  if (effectiveAfter && postedBefore && effectiveAfter > postedBefore) {
+    const lower = postedAfter === effectiveAfter ? `--posted-after ${postedAfter}` : `--since ${sinceDays} (from ${effectiveAfter})`;
+    console.error(`Error: ${lower} is later than --posted-before ${postedBefore}, so no dated posting can match`);
+    process.exit(1);
+  }
 
   // 1. Load providers
   const providers = await loadProviders(PROVIDERS_DIR);
@@ -5081,6 +5343,34 @@ async function main() {
   // description. See the title gate in the scan loop.
   const rescueTitleMisses = contentFilter.rescueTitleMisses === true;
   const titleGate = buildTitleGate(config.title_filter, contentFilter, titleFilter);
+
+  // #7244. A tracked_companies / job_boards entry may carry its own title_filter,
+  // which replaces the global filter for that entry only.
+  const entryTitleGates = new WeakMap();
+  const resolveEntryTitleGate = (entry) => {
+    const entryFilter = (entry?.title_filter && typeof entry.title_filter === 'object' && !Array.isArray(entry.title_filter))
+      ? entry.title_filter
+      : null;
+    if (!entryFilter) {
+      return { titleFilter, titleGate, rawFilter: config.title_filter };
+    }
+    const cached = entryTitleGates.get(entryFilter);
+    if (cached) return cached;
+
+    let raw = entryFilter;
+    // An entry without usable positive keywords keeps the global positives with or without negatives (#7244)
+    const hasEntryPositives = Array.isArray(raw.positive)
+      && raw.positive.some(k => typeof k === 'string' && k.trim().length > 0);
+    if (!hasEntryPositives && config.title_filter?.positive) {
+      raw = { ...raw, positive: config.title_filter.positive };
+    }
+
+    const tf = buildTitleFilter(raw);
+    const tg = buildTitleGate(raw, contentFilter, tf);
+    const compiled = { titleFilter: tf, titleGate: tg, rawFilter: raw };
+    entryTitleGates.set(entryFilter, compiled);
+    return compiled;
+  };
   const candidateCountry = loadCandidateCountry();
   const countryEligibilityFilter = buildCountryEligibilityFilter(config.country_eligibility_filter, candidateCountry);
   const visaFilter = buildVisaFilter(config.visa_filter);
@@ -5253,6 +5543,16 @@ async function main() {
         || target.skip_tiers.some(t => typeof t !== 'string' || !TIERS.includes(t.toLowerCase())))) {
       exitOnConfigError(`${target.name}: skip_tiers must be a list of ${TIERS.join(', ')}, or [] to turn the tier filter off`);
     }
+    if (target.title_filter !== undefined) {
+      if (!target.title_filter || typeof target.title_filter !== 'object' || Array.isArray(target.title_filter)) {
+        exitOnConfigError(`${target.name}: title_filter must be an object with positive and/or negative keyword lists`);
+      }
+      for (const key of Object.keys(target.title_filter)) {
+        if (!['positive', 'negative', 'seniority_boost'].includes(key)) {
+          exitOnConfigError(`${target.name}: title_filter.${key} is not a recognized key - expected one of positive, negative, seniority_boost`);
+        }
+      }
+    }
   }
   const tierFilterActive = skipTiers.length > 0 || targets.some(t => entrySkipTiers(t).length > 0);
   if (tierFilterActive) {
@@ -5357,6 +5657,7 @@ async function main() {
   // company: see lib/board-truncation.mjs. Logged `partial`, never `reachable`.
   /** @type {Map<string, import('./lib/board-truncation.mjs').BoardTruncation>} */
   const partialTargets = new Map();
+  const queryScopedTargets = new Map();
 
   // Arm the failure-path row (#2643) now that the sweep is about to start and
   // every counter it reads is in scope. new_added is hardcoded 0 on a failed
@@ -5451,7 +5752,7 @@ async function main() {
       // posting (Workday's multi-location detail GETs) and can skip postings
       // the title filter below will drop. Absent when this company's filter_on
       // leaves the title out, since then no title is dropped.
-      ...(normalizeFilterOn(company.filter_on).includes('title') ? { titleWanted: (title) => titleGate(title) === 'match' } : {}),
+      ...(normalizeFilterOn(company.filter_on).includes('title') ? { titleWanted: (title) => resolveEntryTitleGate(company).titleGate(title) === 'match' } : {}),
       idCache: idCaches.forProvider(provider.id),
     };
     applyEntryResponseCap(ctx, company);
@@ -5502,6 +5803,9 @@ async function main() {
       st.source += sourceDroppedTotal;
       for (const [reason, n] of Object.entries(sourceDropped)) st.sourceDetail[reason] = (st.sourceDetail[reason] || 0) + n;
       const truncation = boardTruncation(jobs);
+      if (jobs.queryScope) {
+        queryScopedTargets.set(company, { company: company.name, provider: provider.id, ...jobs.queryScope });
+      }
       // Boards (job_boards: aggregators) too: unlike an empty result, which is
       // routine for a keyword search, a capped or failed walk is a real gap.
       if (truncation) partialTargets.set(company.name, truncation);
@@ -5528,6 +5832,7 @@ async function main() {
 
       const declaredFields = normalizeFilterOn(company.filter_on);
       const companySkipTiers = entrySkipTiers(company);
+      const { titleGate: companyTitleGate, rawFilter: companyRawTitleFilter } = resolveEntryTitleGate(company);
       const orderedJobs = preferredLanguageRank ? orderByPreferredLanguage(jobs, preferredLanguageRank) : jobs;
       for (const job of orderedJobs) {
         const listingToken = refreshListingKey(job);
@@ -5586,7 +5891,7 @@ async function main() {
         let titleMissed = false;
         for (const field of declaredFields) {
           if (field === 'title') {
-            const verdict = titleGate(job.title);
+            const verdict = companyTitleGate(job.title);
             if (verdict === 'rescue') { titleMissed = true; continue; }
             if (verdict === 'reject') { failedField = field; break; }
           } else {
@@ -5625,13 +5930,13 @@ async function main() {
           continue;
         }
         if (!company._isBoard) employerLocationAccepted.add(locationUrl);
-        if (!postingAgeFilter(job.postedAt)) {
+        if (!postingAgeFilter(job.postedAt, job.minAgeDays)) {
           totalFilteredPostingAge++;
           st.age++;
           if (!dryRun) ageFilteredOffers.push({ ...job, source: sourceName });
           continue;
         }
-        if (!postedDateFilter(job.postedAt)) {
+        if (!postedDateFilter(job.postedAt, job.minAgeDays)) {
           totalFilteredPostedDate++;
           st.age++;
           continue;
@@ -5659,7 +5964,7 @@ async function main() {
             continue;
           }
           totalRescuedByContent++;
-        } else if (!contentFilter(job.description, matchedTitleKeywords(job.title, config.title_filter))) {
+        } else if (!contentFilter(job.description, matchedTitleKeywords(job.title, companyRawTitleFilter))) {
           totalFilteredContent++;
           st.other++;
           continue;
@@ -5814,10 +6119,7 @@ async function main() {
   };
 
   const companyFetches = async () => {
-    await parallelFetch(tasks, SCAN_CONCURRENCY, progressTicker(tasks.length), {
-      hostLimit: HOST_CONCURRENCY,
-      hostOf: (_task, index) => companyFetchHost(targets[index]),
-    });
+    await parallelFetch(tasks, SCAN_CONCURRENCY, progressTicker(tasks.length), companyFetchPoolOptions(targets));
     await retryTransientFailures();
   };
   if (process.env.CAREER_OPS_HTTP_CACHE === '0') {
@@ -5957,8 +6259,9 @@ async function main() {
   const crossListings = findCrossListings(verifiedOffers, dedupSnapshot.fingerprintHistory);
 
   // 6. Write results
+  let pipelined = 0;
   if (!dryRun && verifiedOffers.length > 0) {
-    await appendToPipeline(verifiedOffers);
+    pipelined = await appendToPipeline(verifiedOffers);
     await appendToScanHistory(verifiedOffers, date);
   }
   // Postings the experience filter dropped: recorded for visibility, no dedup
@@ -6176,7 +6479,11 @@ async function main() {
     console.log(`No apply control:      ${droppedOffers.length} dropped`);
     console.log(`Invalid (guarded):     ${invalidOffers.length} dropped`);
   }
-  console.log(`New offers added:      ${verifiedOffers.length}`);
+  const unsafeCount = verifiedOffers.filter(offer => !safePostingUrl(offer?.url)).length;
+  // A dry run has no write to count, so it previews the number of offers this
+  // boundary would carry, minus the ones it refuses for the same reason.
+  const addedCount = dryRun ? verifiedOffers.length - unsafeCount : pipelined;
+  console.log(`New offers added:      ${addedCount}${unsafeCount > 0 ? ` (${unsafeCount} dropped: no safe http(s) URL)` : ''}`);
 
   // Trust validation summary (only when trust_filter is configured)
   if (config.trust_filter && config.trust_filter.enabled !== false && verifiedOffers.length > 0) {
@@ -6293,6 +6600,13 @@ async function main() {
       for (const line of partialRepeatHints(reasons)) console.log(`   ${line}`);
     }
   }
+  const queryScoped = targets.flatMap(target => queryScopedTargets.has(target) ? [queryScopedTargets.get(target)] : []);
+  if (queryScoped.length > 0) {
+    console.log(`\n⚠️  ${queryScoped.length} target(s) read through keyword queries only:`);
+    for (const { company, config, queries } of queryScoped) {
+      console.log(`   • ${company} (${config}): ${queries.map(query => JSON.stringify(query)).join(', ')}`);
+    }
+  }
   if (unverifiedZeroTargets.length > 0) {
     console.log(`⚠️  ${unverifiedZeroTargets.length} target(s) returned zero jobs without a successful HTTP response: ${unverifiedZeroTargets.join(', ')}`);
   }
@@ -6320,7 +6634,7 @@ async function main() {
     }
     if (dryRun) {
       console.log('\n(dry run — run without --dry-run to save results)');
-    } else {
+    } else if (pipelined > 0) {
       console.log(`\nResults saved to ${PIPELINE_PATH} and ${SCAN_HISTORY_PATH}`);
     }
   }
@@ -6343,7 +6657,7 @@ async function main() {
       filteredLocation: totalFilteredLocation, filteredPostingAge: totalFilteredPostingAge,
       filteredSalary: totalFilteredSalary, filteredWorkplace: totalFilteredWorkplace,
       filteredContent: totalFilteredContent, filteredCooldown: totalFilteredCooldown,
-      dupes: totalDupes, newAdded: verifiedOffers.length, errors: errors.length,
+      dupes: totalDupes, newAdded: pipelined, errors: errors.length,
       filteredBlacklist: totalFilteredBlacklist,
       filteredVisa: totalFilteredVisa,
       filteredPostedDate: totalFilteredPostedDate,
@@ -6376,6 +6690,7 @@ async function main() {
       // Boards read only partly (lib/board-truncation.mjs), so automation can
       // tell a short read from a complete one without parsing stdout.
       partial: [...partialTargets].map(([company, { source: _source, ...t }]) => ({ company, ...t })),
+      ...(queryScoped.length ? { query_scoped: queryScoped } : {}),
       dry_run: dryRun,
     }, errors.length > 0 ? 2 : 0);
   }
